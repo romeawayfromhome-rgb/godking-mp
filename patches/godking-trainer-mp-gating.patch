@@ -1,0 +1,187 @@
+--- /tmp/trainer_orig.cpp	2026-12-08 12:42:02.329960195 +0000
++++ /tmp/trainer_patched.cpp	2026-12-08 12:42:02.358096800 +0000
+@@ -41,6 +41,55 @@
+ 
+ #include "natives.h"  // includes main.h, types.h, nativecaller.h
+ 
++// ---- GodkingMP session integration (multiplayer/ARCHITECTURE.md section 6) ----
++// GodkingMP.asi publishes a SessionBlock in a named file mapping. When it
++// exists and connected==1, host-only hotkeys (time/weather/density/slow-mo)
++// become requests to the server instead of local changes, and the MP plugin
++// applies the broadcast values. LOCAL options are untouched. Money stays
++// impossible (no native) and is not gated anywhere — it does not exist.
++// NOTE: copy GodkingMPShared.h into this build dir (or add the multiplayer
++// src dir to the include path) before building. The block fields are plain
++// aligned u32s; the trainer writes request/teleport fields while the MP net
++// thread reads them — benign on x86, sequence numbers make it unambiguous.
++#include "GodkingMPShared.h"
++
++static HANDLE g_mpMap = nullptr;
++static gkmp::SessionBlock* g_mpBlock = nullptr;
++
++static void mpOpenBlock() {
++    g_mpMap = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, gkmp::kIpcMapName);
++    if (g_mpMap) {
++        g_mpBlock = static_cast<gkmp::SessionBlock*>(
++            MapViewOfFile(g_mpMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(gkmp::SessionBlock)));
++        if (!g_mpBlock || g_mpBlock->magic != gkmp::kIpcMagic) {
++            if (g_mpBlock) { UnmapViewOfFile(g_mpBlock); g_mpBlock = nullptr; }
++            CloseHandle(g_mpMap); g_mpMap = nullptr;
++        }
++    }
++}
++static void mpCloseBlock() {
++    if (g_mpBlock) UnmapViewOfFile(g_mpBlock);
++    if (g_mpMap) CloseHandle(g_mpMap);
++    g_mpBlock = nullptr; g_mpMap = nullptr;
++}
++static bool mpInSession() {
++    // Re-open lazily: GodkingMP.asi may load after the trainer.
++    if (!g_mpBlock) mpOpenBlock();
++    return g_mpBlock && g_mpBlock->connected != 0;
++}
++static bool mpIsHost() { return mpInSession() && g_mpBlock->isHost != 0; }
++static void mpSendRequest(uint8_t setting, uint32_t valueBits) {
++    if (!g_mpBlock) return;
++    g_mpBlock->requestSetting = setting;
++    g_mpBlock->requestValueBits = valueBits;
++    g_mpBlock->requestSeq++;
++}
++static void mpDeclareTeleport(float x, float y, float z) {
++    if (!g_mpBlock) return;
++    g_mpBlock->tx = x; g_mpBlock->ty = y; g_mpBlock->tz = z;
++    g_mpBlock->teleportSeq++;
++}
++
+ // ---------------------------------------------------------------------------
+ // joaat (RAGE 32-bit hash) — used at runtime for weather type names.
+ // TODO(ASSUMED): VI weather names/hashes follow the GTA V joaat scheme.
+@@ -103,8 +152,25 @@
+     if (isUpNow || wasDownBefore) return;  // toggles fire once per press.
+ 
+     switch (key) {
+-        case VK_F2:  g_reqTimeCycle = true; break;
+-        case VK_F3:  g_reqWeather = true; break;
++        case VK_F2:
++            if (mpInSession()) {
++                if (!mpIsHost()) { showNotification("Host only - ask the host to change time"); break; }
++                mpSendRequest(gkmp::SET_HOUR, (g_mpBlock->hour + 6) % 24);
++                showNotification("Time change requested");
++            } else {
++                g_reqTimeCycle = true;
++            }
++            break;
++        case VK_F3:
++            if (mpInSession()) {
++                if (!mpIsHost()) { showNotification("Host only - ask the host to change weather"); break; }
++                g_weatherIdx = (g_weatherIdx + 1) % kNumWeathers;
++                mpSendRequest(gkmp::SET_WEATHER, joaat(kWeathers[g_weatherIdx]));
++                showNotification("Weather change requested");
++            } else {
++                g_reqWeather = true;
++            }
++            break;
+         case VK_F5:  g_reqHealthBoost = true; break;
+         case VK_F7:
+             g_god = !g_god;
+@@ -133,12 +199,28 @@
+             showNotification(g_stamina ? "Infinite stamina ON" : "Infinite stamina OFF");
+             break;
+         case VK_NUMPAD2:
+-            g_lowDensity = !g_lowDensity;
+-            showNotification(g_lowDensity ? "Low density ON" : "Low density OFF");
++            if (mpInSession()) {
++                if (!mpIsHost()) { showNotification("Host only - ask the host to change density"); break; }
++                float d = (g_mpBlock->density > 0.5f) ? 0.1f : 1.0f;
++                uint32_t b; std::memcpy(&b, &d, 4);
++                mpSendRequest(gkmp::SET_DENSITY, b);
++                showNotification("Density change requested");
++            } else {
++                g_lowDensity = !g_lowDensity;
++                showNotification(g_lowDensity ? "Low density ON" : "Low density OFF");
++            }
+             break;
+         case VK_NUMPAD3:
+-            g_slowmo = !g_slowmo;
+-            showNotification(g_slowmo ? "Slow motion ON" : "Slow motion OFF");
++            if (mpInSession()) {
++                if (!mpIsHost()) { showNotification("Host only - ask the host to change time scale"); break; }
++                float ts = (g_mpBlock->timeScale > 0.7f) ? 0.4f : 1.0f;
++                uint32_t b; std::memcpy(&b, &ts, 4);
++                mpSendRequest(gkmp::SET_TIMESCALE, b);
++                showNotification("Time scale change requested");
++            } else {
++                g_slowmo = !g_slowmo;
++                showNotification(g_slowmo ? "Slow motion ON" : "Slow motion OFF");
++            }
+             break;
+         case VK_NUMPAD4: g_reqDuplicate = true; break;
+         case VK_NUMPAD5: g_reqRadioSkip = true; break;
+@@ -196,6 +278,9 @@
+             np.x = p.x - std::sin(rad) * 50.0f;
+             np.y = p.y + std::cos(rad) * 50.0f;
+             np.z = p.z;
++            // In a session, declare the jump first so the server exempts
++            // it from the speed check (multiplayer/PROTOCOL.md section 4).
++            if (mpInSession()) mpDeclareTeleport(np.x, np.y, np.z);
+             // TODO(VERIFY): bool params are a GTA V-based guess.
+             ENTITY::SET_ENTITY_COORDS(me, np, TRUE, FALSE, FALSE, TRUE, 0.0f);
+             showNotification("Teleported 50 m forward");
+@@ -266,7 +351,7 @@
+             PED::_RESTORE_PED_STAMINA(me, 100.0f);
+             PED::_SET_STAMINA_DEPLETION_MULTIPLIER(me, 0.0f);
+         }
+-        if (g_lowDensity) {
++        if (g_lowDensity && !mpInSession()) {
+             // TODO(VERIFY): ped density native is inferred-medium.
+             VEHICLE::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(0.1f);
+             VEHICLE::SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(0.1f);
+@@ -274,10 +359,14 @@
+             VEHICLE::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(0.1f);
+             PED::SET_PED_DENSITY_MULTIPLIER_THIS_FRAME(0.1f);
+         }
+-        if (g_slowmo) {
+-            MISC::SET_TIME_SCALE(0.4f);
+-        } else {
+-            MISC::SET_TIME_SCALE(1.0f);
++        // In a session the MP plugin applies the broadcast time scale;
++        // the trainer must not fight it every frame.
++        if (!mpInSession()) {
++            if (g_slowmo) {
++                MISC::SET_TIME_SCALE(0.4f);
++            } else {
++                MISC::SET_TIME_SCALE(1.0f);
++            }
+         }
+ 
+         // Vehicle god mode + repair.
+@@ -341,6 +430,13 @@
+                       g_god ? 1 : 0, g_neverWanted ? 1 : 0,
+                       g_infAmmo ? 1 : 0, g_vehGod ? 1 : 0,
+                       g_fly ? 1 : 0, g_slowmo ? 1 : 0, speedKmh);
++        if (mpInSession()) {
++            size_t len = std::strlen(status);
++            std::snprintf(status + len, sizeof(status) - len,
++                          " | MP slot %u%s %u players %u ms",
++                          g_mpBlock->slot, g_mpBlock->isHost ? " HOST" : "",
++                          g_mpBlock->playerCount, g_mpBlock->pingMs);
++        }
+         drawText(status, 0.01f, 0.04f, 0.014f, 0xFFFFFFFF, 0);
+ 
+         (void)playerIdx;
+@@ -350,6 +446,7 @@
+ 
+ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
+     if (reason == DLL_PROCESS_ATTACH) {
++        mpOpenBlock();  // no-op if GodkingMP.asi is not loaded (yet)
+         keyboardHandlerRegister(onKey);
+         scriptRegister(module, scriptMain);
+         logLine("GodkingTrainer: loaded");
+@@ -357,6 +454,7 @@
+     if (reason == DLL_PROCESS_DETACH) {
+         keyboardHandlerUnregister(onKey);
+         scriptUnregister(module);
++        mpCloseBlock();
+     }
+     return TRUE;
+ }
